@@ -19,13 +19,34 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
-from torch.utils.tensorboard import SummaryWriter
 
 from src.config import add_config_args, load_config
 from src.data.nuscenes_loader import NuScenesPairs
 from src.data.splits import nuscenes_scene_split
 from src.models.dual_encoder import DualEncoder
 from src.training.contrastive_loss import info_nce_loss, recall_at_k
+
+
+class _NullWriter:
+    """Stands in for SummaryWriter when TensorBoard can't be imported."""
+
+    def add_scalar(self, *args, **kwargs) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def make_writer(log_dir: str):
+    """TensorBoard is optional: a broken install (e.g. Colab's TensorFlow) must not stop training."""
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+
+        return SummaryWriter(log_dir=log_dir)
+    except Exception as exc:  # ImportError, or SystemError from a broken TensorFlow
+        print(f"TensorBoard unavailable ({type(exc).__name__}); continuing without it. "
+              f"Metrics are still printed and saved to the reports folder.")
+        return _NullWriter()
 
 
 def set_seed(seed: int) -> None:
@@ -93,7 +114,7 @@ def train(cfg: dict) -> dict:
 
     ckpt_dir = Path(paths["checkpoint_dir"])
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    writer = SummaryWriter(log_dir=paths["log_dir"])
+    writer = make_writer(paths["log_dir"])
 
     best = {**evaluate(model, val_loader, device), "epoch": 0}
     print(f"Epoch  0 (untrained) | R@1={best['recall@1']:.3f} R@5={best['recall@5']:.3f} "
