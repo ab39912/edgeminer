@@ -1,0 +1,46 @@
+# EdgeMiner default configuration.
+# Override any key from the CLI, e.g.:
+#   python -m src.training.train --config configs/default.yaml --set train.num_epochs=5
+
+data:
+  dataroot: data/nuscenes
+  version: v1.0-mini          # v1.0-trainval for the full dataset
+  camera_channel: CAM_FRONT
+  image_size: 224
+  num_lidar_points: 4096
+  split: official              # "official" (devkit scene split) or "random_scene"
+  val_ratio: 0.2               # only used for random_scene
+  seed: 42
+
+model:
+  embed_dim: 256
+  freeze_image_backbone: true
+
+train:
+  num_epochs: 20
+  batch_size: 32
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  num_workers: 2
+  grad_clip: 1.0
+
+paths:
+  checkpoint_dir: artifacts/checkpoints
+  log_dir: artifacts/logs
+  embeddings: artifacts/embeddings/all.pt
+  index_dir: artifacts/index
+  detections: artifacts/detections/yolov8l.pt
+  reports: artifacts/reports
+
+detector:
+  weights: yolov8l.pt
+  confidence_threshold: 0.05
+  match_score_threshold: 0.25  # detections below this don't count when matching to GT
+  gt_iou_threshold: 0.5       # IoU for matching a detection to a projected GT box
+  gt_min_visibility: 2         # nuScenes visibility token: 1=0-40%, 2=40-60%, 3=60-80%, 4=80-100%
+
+mining:
+  budget_fraction: 0.10        # share of frames we can afford to label
+  max_per_scene: 2             # cap on frames per drive in one labeling batch
+  uncertainty_weight: 0.7      # 1.0 = pure uncertainty ranking, 0.0 = pure diversity
+  random_trials: 200           # random-sampling baseline repetitions

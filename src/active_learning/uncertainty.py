@@ -16,10 +16,15 @@ Implemented strategies:
 A single "uncertainty score" per scene, normalized to [0, 1], makes ranking easy.
 """
 
-from typing import Dict, List
 
 import numpy as np
-import torch
+
+
+def _to_numpy(x) -> np.ndarray:
+    """Accept torch tensors, lists or arrays without importing torch."""
+    if hasattr(x, "detach"):
+        x = x.detach().cpu().numpy()
+    return np.asarray(x)
 
 
 def compute_scene_uncertainty(detection: dict) -> dict:
@@ -49,10 +54,8 @@ def compute_scene_uncertainty(detection: dict) -> dict:
             "num_detections": 0,
         }
 
-    confs = confidences.numpy() if isinstance(confidences, torch.Tensor) else np.asarray(confidences)
-    classes = detection["classes"]
-    if isinstance(classes, torch.Tensor):
-        classes = classes.numpy()
+    confs = _to_numpy(confidences).astype(np.float64)
+    classes = _to_numpy(detection["classes"])
 
     mean_conf = float(confs.mean())
     min_conf = float(confs.min())
@@ -81,9 +84,9 @@ def compute_scene_uncertainty(detection: dict) -> dict:
 
 
 def compute_dataset_uncertainty(
-    detections: Dict[str, dict],
+    detections: dict[str, dict],
     composite_weights: dict = None,
-) -> Dict[str, dict]:
+) -> dict[str, dict]:
     """
     Compute uncertainty for every scene in the dataset.
 
@@ -135,10 +138,10 @@ def compute_dataset_uncertainty(
 
 
 def rank_by_uncertainty(
-    uncertainty_scores: Dict[str, dict],
+    uncertainty_scores: dict[str, dict],
     top_k: int = 20,
     score_key: str = "composite_score",
-) -> List[tuple]:
+) -> list[tuple]:
     """
     Return the top-K most uncertain scenes.
 
@@ -152,7 +155,7 @@ def rank_by_uncertainty(
     return [(token, scores[score_key]) for token, scores in ranked[:top_k]]
 
 
-def summarize_uncertainty(uncertainty_scores: Dict[str, dict]):
+def summarize_uncertainty(uncertainty_scores: dict[str, dict]):
     """Print a quick summary of the uncertainty distribution."""
     composite = np.array([s["composite_score"] for s in uncertainty_scores.values()])
     no_det_count = sum(1 for s in uncertainty_scores.values() if s["is_no_detection"] > 0.5)
