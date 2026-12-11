@@ -27,5 +27,5 @@ jobs:
       # Only what the tests need: CPU torch and light deps. The tests use stub
       # backbones and synthetic data, so no dataset or model download is required.
       - run: pip install torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cpu
-      - run: pip install "numpy<2" pillow pyyaml fastapi python-multipart pydantic -r requirements-dev.txt
+      - run: pip install "numpy<2" scipy matplotlib pillow pyyaml fastapi python-multipart pydantic -r requirements-dev.txt
       - run: pytest

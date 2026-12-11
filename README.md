@@ -38,7 +38,9 @@ A self-driving perception model improves fastest when it is retrained on the sce
 
 1. **Embed.** A camera tower (frozen DINOv2 ViT-S/14 + trained head) and a LiDAR tower (PointNet) are trained with symmetric InfoNCE so both modalities share one embedding space.
 2. **Index.** FAISS supports image→image, LiDAR→LiDAR and cross-modal search.
-3. **Score.** A COCO-pretrained YOLOv8-L runs over every front-camera frame; five confidence signals are combined into one uncertainty score.
+3. **Score.** A COCO-pretrained YOLOv8-L runs over every front-camera frame. Two signals per frame:
+   - *Uncertainty*: five confidence statistics combined into one score.
+   - *LiDAR gaps*: ground-filtered LiDAR points are clustered into objects, projected into the image, and counted when no detection box covers them. This targets objects the detector never proposed, which a confidence score cannot see. (`src/active_learning/lidar_gaps.py`)
 4. **Select.** Frames are chosen by uncertainty plus a k-center diversity term, with a per-drive cap so one batch covers several drives.
 5. **Validate.** nuScenes 3D boxes are projected into the camera, matched to detections (IoU ≥ 0.5, same class, visibility ≥ 40%), and the real misses in each frame are compared with the ranking.
 
@@ -186,7 +188,7 @@ notebooks/          exploration only; src/ is the source of truth
 
 ## Roadmap
 
-- [ ] A signal for *missing* detections: LiDAR clusters with no matching 2D box, and camera/LiDAR disagreement
+- [x] A signal for *missing* detections: LiDAR clusters with no matching 2D box (implemented; evaluation on nuScenes mini pending)
 - [ ] Full nuScenes trainval (850 scenes) for the encoder and the mining evaluation
 - [ ] Retraining loop: fine-tune the detector on mined vs. random batches of equal size and compare mAP per label
 - [ ] Budget in labeling cost (objects per frame) as well as frames

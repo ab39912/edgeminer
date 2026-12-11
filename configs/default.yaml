@@ -44,3 +44,12 @@ mining:
   max_per_scene: 2             # cap on frames per drive in one labeling batch
   uncertainty_weight: 0.7      # 1.0 = pure uncertainty ranking, 0.0 = pure diversity
   random_trials: 200           # random-sampling baseline repetitions
+
+lidar_gaps:                    # LiDAR objects in view that no detection explains
+  z_min: 0.3                   # metres above ground; lower points are treated as ground
+  z_max: 2.5                   # higher points are overhead (trees, signs)
+  max_range: 50.0
+  cell: 0.4                    # bird's-eye grid cell for clustering, metres
+  min_points: 8
+  max_extent: 12.0             # wider clusters are walls/buildings
+  covered_fraction: 0.5        # share of a cluster's image points a detection box must cover
