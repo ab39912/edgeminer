@@ -1,27 +1,16 @@
 """
-Failure Atlas for EdgeMiner.
+Failure Atlas: a 2-D UMAP view of the scene embeddings, coloured by detector
+uncertainty, plus helpers that turn high-uncertainty frames into labeling batches
+by retrieving similar frames with FAISS.
 
-Builds the headline portfolio artifact: a 2-D UMAP projection of all scene
-embeddings, colored by detector uncertainty. The "failure halo" — high-uncertainty
-scenes — clusters visibly in embedding space, revealing the systematic failure
-modes of the perception model.
-
-Combined with FAISS retrieval from Phase 2, this enables the full active learning
-workflow: pick a failure scene, retrieve similar failures via FAISS, treat the
-cluster as a labeling target.
+UMAP is a visual aid only. Whether uncertain frames really are detector failures
+is measured against ground truth in src/evaluation and scripts/evaluate_mining.py.
 """
 
 from pathlib import Path
-from typing import Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
-import torch
-
-try:
-    import umap
-except ImportError:
-    raise ImportError("UMAP not installed. In Colab: !pip install umap-learn -q")
 
 
 def build_failure_atlas(
@@ -47,6 +36,9 @@ def build_failure_atlas(
             composite:  (N,) array of composite uncertainty scores
             num_detections: (N,) array of detection counts
     """
+    import torch
+    import umap
+
     data = torch.load(embeddings_path, map_location="cpu", weights_only=False)
     image_emb = data["image_embeddings"].numpy()
     tokens = data["sample_tokens"]
@@ -74,12 +66,12 @@ def build_failure_atlas(
 
 def plot_failure_atlas(
     atlas: dict,
-    save_path: Optional[str] = None,
+    save_path: str | None = None,
     title: str = "EdgeMiner Failure Atlas",
     figsize: tuple = (12, 9),
 ) -> plt.Figure:
     """
-    Render the headline scatter plot: UMAP coords colored by uncertainty.
+    Render the scatter plot: UMAP coords colored by uncertainty.
 
     Highlights the top-10% most uncertain scenes (the failure halo).
     """
@@ -133,28 +125,28 @@ def plot_failure_atlas(
 
 def find_failure_clusters(
     atlas: dict,
-    index,                            # EdgeMinerIndex from Phase 2
+    index,                            # EdgeMinerIndex
     uncertainty_scores: dict,
     top_n_failures: int = 5,
     cluster_size: int = 5,
+    sample_to_scene: dict | None = None,
+    max_per_scene: int = 1,
+    search_depth: int = 50,
 ) -> list:
     """
-    For each of the top-N most uncertain scenes, retrieve K similar scenes
-    via FAISS. Result is a list of "failure clusters" suitable for batch
-    labeling — the active learning output.
+    For each of the top-N most uncertain frames, retrieve similar frames via FAISS
+    to form a labeling batch ("failure cluster").
 
-    Returns:
-        list of dicts, one per failure cluster:
-            {
-                "anchor_token": str,
-                "anchor_score": float,
-                "anchor_idx": int,
-                "cluster_tokens": list of K tokens (anchor + K-1 retrieved),
-                "cluster_indices": list of K dataset indices,
-                "cluster_similarities": list of K similarity scores,
-            }
+    Without `sample_to_scene`, neighbours are mostly the previous/next keyframes of
+    the same drive (0.5 s apart), which makes a batch of near-duplicates. Passing
+    `sample_to_scene` (see src.data.splits.sample_to_scene) keeps at most
+    `max_per_scene` frames from each drive, so the batch shows the same failure
+    mode across *different* drives.
+
+    Returns a list of dicts with anchor_token, anchor_score, anchor_idx,
+    anchor_num_detections, cluster_tokens, cluster_indices, cluster_similarities
+    and cluster_scenes. The anchor is always the first entry of each cluster.
     """
-    # Rank scenes by uncertainty (descending)
     ranked = sorted(
         uncertainty_scores.items(),
         key=lambda x: x[1]["composite_score"],
@@ -164,17 +156,29 @@ def find_failure_clusters(
     clusters = []
     for token, scores in ranked:
         anchor_idx = atlas["tokens"].index(token)
-        # Retrieve cluster_size similar scenes (including anchor itself)
-        results = index.query_image_to_image(anchor_idx, k=cluster_size)
+        depth = cluster_size if sample_to_scene is None else max(search_depth, cluster_size)
+        results = index.query_image_to_image(anchor_idx, k=min(depth, len(atlas["tokens"])))
+
+        picked, per_scene = [], {}
+        for r in results:
+            scene = sample_to_scene.get(r["sample_token"]) if sample_to_scene else None
+            if scene is not None and per_scene.get(scene, 0) >= max_per_scene and r["index"] != anchor_idx:
+                continue
+            per_scene[scene] = per_scene.get(scene, 0) + 1
+            picked.append(r)
+            if len(picked) == cluster_size:
+                break
 
         clusters.append({
             "anchor_token": token,
             "anchor_score": scores["composite_score"],
             "anchor_idx": anchor_idx,
             "anchor_num_detections": scores["num_detections"],
-            "cluster_tokens": [r["sample_token"] for r in results],
-            "cluster_indices": [r["index"] for r in results],
-            "cluster_similarities": [r["similarity"] for r in results],
+            "cluster_tokens": [r["sample_token"] for r in picked],
+            "cluster_indices": [r["index"] for r in picked],
+            "cluster_similarities": [r["similarity"] for r in picked],
+            "cluster_scenes": [sample_to_scene.get(r["sample_token"]) if sample_to_scene else None
+                               for r in picked],
         })
 
     return clusters
@@ -184,14 +188,13 @@ def visualize_failure_cluster(
     cluster: dict,
     nusc,
     dataroot: str,
-    save_path: Optional[str] = None,
+    save_path: str | None = None,
     camera_channel: str = "CAM_FRONT",
 ) -> plt.Figure:
     """
     Render one failure cluster as a row of camera images.
 
     Anchor on the left, retrieved similar failures to the right.
-    This is the per-cluster screenshot for the README.
     """
     from PIL import Image
 
@@ -213,7 +216,7 @@ def visualize_failure_cluster(
             axes[i].set_title(f"#{i}  sim={sim:.3f}", fontsize=9)
         axes[i].axis("off")
 
-    plt.suptitle("Failure Cluster: anchor + 4 similar scenes (active learning batch)",
+    plt.suptitle(f"Failure cluster: anchor + {k - 1} similar frames (labeling batch)",
                  fontsize=11)
     plt.tight_layout()
 

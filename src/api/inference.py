@@ -1,175 +1,118 @@
 """
-Inference pipeline for EdgeMiner.
+Inference engine: load a trained checkpoint, embed images, search the FAISS index.
 
-Loads a trained dual encoder checkpoint and provides:
-    - Image preprocessing (resize, normalize, batch)
-    - Single-image and batch embedding extraction
-    - Index loading and retrieval
-
-Designed to be importable from FastAPI, Streamlit, scripts, and tests alike.
+Shared by the FastAPI service, the scripts and the tests.
 """
+
+from __future__ import annotations
 
 import io
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Union, List
+from typing import Union
 
 import numpy as np
 import torch
 from PIL import Image
-from torchvision import transforms
 
-try:
-    from src.models.dual_encoder import DualEncoder
-    from src.retrieval.faiss_index import EdgeMinerIndex
-except ImportError:
-    pass  # Resolved at runtime when modules are co-located
+from src.data.nuscenes_loader import image_transform
+from src.models.dual_encoder import DualEncoder
 
-
-IMAGENET_MEAN = [0.485, 0.456, 0.406]
-IMAGENET_STD = [0.229, 0.224, 0.225]
+ImageLike = Union[Image.Image, bytes, str, Path]
 
 
 class EdgeMinerInference:
     """
-    Production-ready inference wrapper around the trained dual encoder.
-
-    Typical usage:
-        engine = EdgeMinerInference(
-            checkpoint_path='best.pt',
-            index_dir='index/',
-            device='cpu',  # or 'cuda'
-        )
-        # Single query
-        emb = engine.encode_image(pil_image)
-        results = engine.search(emb, k=5)
-
-        # Batch query
-        embs = engine.encode_images_batch([img1, img2, img3])
+    engine = EdgeMinerInference("artifacts/checkpoints/best.pt", index_dir="artifacts/index")
+    emb = engine.encode_image(pil_image)
+    hits = engine.search(emb, k=5)
     """
 
     def __init__(
         self,
-        checkpoint_path: str,
-        index_dir: Optional[str] = None,
+        checkpoint_path: str | None = None,
+        index_dir: str | None = None,
         device: str = "cpu",
         image_size: int = 224,
         embed_dim: int = 256,
-        quantized: bool = False,
+        model: torch.nn.Module | None = None,
     ):
         self.device = torch.device(device)
-        self.embed_dim = embed_dim
-        self.quantized = quantized
+        self.transform = image_transform(image_size)
+        if model is None:
+            if checkpoint_path is None:
+                raise ValueError("Pass either checkpoint_path or model")
+            model = self._load_model(checkpoint_path, embed_dim)
+        self.model = model.to(self.device).eval()
+        self.checkpoint_path = checkpoint_path
 
-        # Image preprocessing pipeline
-        self.transform = transforms.Compose([
-            transforms.Resize((image_size, image_size)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-        ])
-
-        # Load model
-        self.model = self._load_model(checkpoint_path)
-        self.model.eval()
-
-        # Optional: load FAISS index for retrieval endpoints
         self.index = None
-        if index_dir is not None and Path(index_dir).exists():
-            self.index = EdgeMinerIndex.load(index_dir)
-            print(f"FAISS index loaded: {len(self.index.sample_tokens)} scenes")
+        if index_dir is not None:
+            from src.retrieval.faiss_index import EdgeMinerIndex
 
-    def _load_model(self, checkpoint_path: str) -> torch.nn.Module:
+            if not Path(index_dir).exists():
+                raise FileNotFoundError(f"Index directory not found: {index_dir}")
+            self.index = EdgeMinerIndex.load(index_dir)
+
+    def _load_model(self, checkpoint_path: str, embed_dim: int) -> torch.nn.Module:
+        # Our own checkpoints contain the config dict, so weights_only=False is needed.
+        # Only load checkpoints you produced yourself.
         ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
-        model = DualEncoder(embed_dim=self.embed_dim, freeze_image_backbone=True)
+        model_cfg = ckpt.get("config", {}).get("model", {"embed_dim": embed_dim})
+        model = DualEncoder(**model_cfg)
         model.load_state_dict(ckpt["model_state_dict"])
-        model = model.to(self.device)
-        print(f"Model loaded from {checkpoint_path} (epoch {ckpt.get('epoch', '?')})")
         return model
 
-    # ---------- Preprocessing ----------
+    # ---------- preprocessing ----------
 
-    def preprocess_image(self, image: Union[Image.Image, bytes, str]) -> torch.Tensor:
-        """
-        Accept PIL, raw bytes, or a file path. Return (3, H, W) tensor.
-
-        This is the preprocessing layer the JD calls "scalable data preprocessing."
-        """
+    def preprocess_image(self, image: ImageLike) -> torch.Tensor:
+        """PIL image, raw bytes or file path -> (3, H, W) normalised tensor."""
         if isinstance(image, bytes):
-            image = Image.open(io.BytesIO(image)).convert("RGB")
-        elif isinstance(image, str):
-            image = Image.open(image).convert("RGB")
-        elif isinstance(image, Image.Image):
-            image = image.convert("RGB")
-        else:
+            image = Image.open(io.BytesIO(image))
+        elif isinstance(image, (str, Path)):
+            image = Image.open(image)
+        elif not isinstance(image, Image.Image):
             raise TypeError(f"Unsupported image type: {type(image)}")
-        return self.transform(image)
+        return self.transform(image.convert("RGB"))
 
-    # ---------- Encoding ----------
-
-    @torch.no_grad()
-    def encode_image(self, image: Union[Image.Image, bytes, str]) -> np.ndarray:
-        """Encode a single image to a 256-d L2-normalized embedding."""
-        tensor = self.preprocess_image(image).unsqueeze(0).to(self.device)
-        emb = self.model.image_encoder(tensor)
-        return emb.cpu().numpy().squeeze(0)
+    # ---------- encoding ----------
 
     @torch.no_grad()
-    def encode_images_batch(
-        self,
-        images: List[Union[Image.Image, bytes, str]],
-        batch_size: int = 16,
-    ) -> np.ndarray:
-        """
-        Batch inference for efficiency.
+    def encode_image(self, image: ImageLike) -> np.ndarray:
+        """One image -> (D,) L2-normalised embedding."""
+        return self.encode_images_batch([image])[0]
 
-        Returns (N, 256) array. Always processes in chunks of `batch_size` so
-        memory stays bounded for large inputs.
-        """
-        all_embs = []
+    @torch.no_grad()
+    def encode_images_batch(self, images: Sequence[ImageLike], batch_size: int = 16) -> np.ndarray:
+        """N images -> (N, D) embeddings, processed in fixed-size chunks to bound memory."""
+        out: list[np.ndarray] = []
         for i in range(0, len(images), batch_size):
-            chunk = images[i:i + batch_size]
-            tensors = torch.stack([self.preprocess_image(img) for img in chunk]).to(self.device)
-            embs = self.model.image_encoder(tensors)
-            all_embs.append(embs.cpu().numpy())
-        return np.concatenate(all_embs, axis=0)
+            batch = torch.stack([self.preprocess_image(im) for im in images[i:i + batch_size]])
+            out.append(self.model.image_encoder(batch.to(self.device)).cpu().numpy())
+        return np.concatenate(out, axis=0)
 
-    # ---------- Retrieval ----------
+    # ---------- retrieval ----------
 
-    def search(
-        self,
-        query_embedding: np.ndarray,
-        k: int = 5,
-        target_modality: str = "image",
-    ) -> List[dict]:
-        """Retrieve top-K similar scenes from the FAISS index."""
+    def search(self, query_embedding: np.ndarray, k: int = 5, target_modality: str = "image") -> list[dict]:
         if self.index is None:
-            raise RuntimeError("No FAISS index loaded. Pass index_dir at init.")
-        return self.index.query_with_vector(
-            query_embedding, target_modality=target_modality, k=k
-        )
+            raise RuntimeError("No FAISS index loaded; pass index_dir.")
+        return self.index.query_with_vector(query_embedding, target_modality=target_modality, k=k)
 
-    # ---------- Diagnostics ----------
+    # ---------- diagnostics ----------
 
-    def benchmark(self, num_images: int = 100, batch_size: int = 16) -> dict:
-        """Measure throughput: images per second under realistic load."""
-        # Create dummy data
-        dummy_image = Image.new("RGB", (1600, 900), color=(128, 128, 128))
-        images = [dummy_image] * num_images
-
-        # Warmup (compile JIT paths, allocate memory)
-        _ = self.encode_images_batch(images[:batch_size], batch_size=batch_size)
-
-        # Timed run
+    def benchmark(self, images: Sequence[ImageLike], batch_size: int = 16, warmup: int = 1) -> dict:
+        """Throughput/latency on the given (ideally real) images, after `warmup` batches."""
+        for _ in range(warmup):
+            self.encode_images_batch(images[:batch_size], batch_size=batch_size)
         start = time.perf_counter()
-        _ = self.encode_images_batch(images, batch_size=batch_size)
+        self.encode_images_batch(images, batch_size=batch_size)
         elapsed = time.perf_counter() - start
-
         return {
-            "num_images": num_images,
+            "num_images": len(images),
             "batch_size": batch_size,
-            "elapsed_seconds": round(elapsed, 4),
-            "throughput_images_per_sec": round(num_images / elapsed, 2),
-            "ms_per_image": round(elapsed / num_images * 1000, 3),
+            "throughput_images_per_sec": round(len(images) / elapsed, 2),
+            "ms_per_image": round(1000 * elapsed / len(images), 2),
             "device": str(self.device),
-            "quantized": self.quantized,
+            "threads": torch.get_num_threads(),
         }

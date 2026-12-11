@@ -1,26 +1,27 @@
-# EdgeMiner runtime dependencies.
-# Pin versions where stability matters; leave loose where flexibility is fine.
-
-# Core ML
-torch>=2.0,<2.5
-torchvision>=0.15
+# Runtime dependencies. Install PyTorch first from https://pytorch.org for your CUDA version.
+torch>=2.1,<2.6
+torchvision>=0.16,<0.21
 numpy>=1.24,<2.0
 Pillow>=10.0
+PyYAML>=6.0
+tqdm>=4.66
+matplotlib>=3.7
+
+# Data
+nuscenes-devkit>=1.1.11
 
 # Retrieval
 faiss-cpu>=1.7.4
 
+# Active learning / analysis
+ultralytics>=8.1
+umap-learn>=0.5
+
+# Training logs
+tensorboard>=2.14
+
 # API
-fastapi>=0.104
-uvicorn[standard]>=0.24
-python-multipart>=0.0.6
+fastapi>=0.110
+uvicorn[standard]>=0.27
+python-multipart>=0.0.9
 pydantic>=2.0
-
-# Frontend (optional - separate file for Streamlit-only deploys)
-streamlit>=1.28
-requests>=2.31
-
-# Testing
-pytest>=7.4
-pytest-asyncio>=0.21
-httpx>=0.25

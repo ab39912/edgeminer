@@ -7,31 +7,25 @@ Supports:
     - Within-modal queries (image -> image, "find scenes that look like this")
     - Persistence to disk
 
-For 404 samples we use a simple exact index (IndexFlatIP for cosine similarity
-on L2-normalized vectors). For larger datasets you'd swap to IndexIVFPQ or HNSW.
+Uses an exact index (IndexFlatIP = cosine similarity on L2-normalised vectors).
+That is the right choice up to roughly a few hundred thousand vectors; past that,
+an approximate index (IVF-PQ or HNSW) trades a little recall for much lower
+latency and memory. See the "Scaling" section of the README.
 
 Usage:
     from src.retrieval.faiss_index import EdgeMinerIndex
 
-    index = EdgeMinerIndex.from_embeddings_file(
-        '/content/drive/MyDrive/edgeminer/embeddings/all.pt'
-    )
+    index = EdgeMinerIndex.from_embeddings_file("artifacts/embeddings/all.pt")
     # Query: given image #5, find the 5 most similar LiDAR scenes
     results = index.query_image_to_lidar(query_idx=5, k=5)
 """
 
 from pathlib import Path
-from typing import Optional, Union
+from typing import Union
 
+import faiss
 import numpy as np
 import torch
-
-try:
-    import faiss
-except ImportError:
-    raise ImportError(
-        "FAISS not installed. In Colab: !pip install faiss-cpu -q"
-    )
 
 
 class EdgeMinerIndex:
@@ -47,7 +41,7 @@ class EdgeMinerIndex:
         image_embeddings: np.ndarray,
         lidar_embeddings: np.ndarray,
         sample_tokens: list,
-        metadata: Optional[dict] = None,
+        metadata: dict | None = None,
     ):
         assert image_embeddings.shape == lidar_embeddings.shape, \
             f"Shape mismatch: {image_embeddings.shape} vs {lidar_embeddings.shape}"
@@ -158,18 +152,3 @@ class EdgeMinerIndex:
         d = Path(dir_path)
         return cls.from_embeddings_file(str(d / "embeddings.pt"))
 
-
-if __name__ == "__main__":
-    # Build the index from an existing embeddings file
-    EMBED_PATH = "/content/drive/MyDrive/edgeminer/embeddings/all.pt"
-    INDEX_DIR = "/content/drive/MyDrive/edgeminer/index"
-
-    index = EdgeMinerIndex.from_embeddings_file(EMBED_PATH)
-
-    # Quick sanity check: query with sample 0, see if it retrieves itself
-    results = index.query_image_to_lidar(query_idx=0, k=3)
-    print("\nQuery: image #0 -> top-3 LiDAR matches")
-    for r in results:
-        print(f"  idx={r['index']:3d}  sim={r['similarity']:.3f}  token={r['sample_token'][:8]}...")
-
-    index.save(INDEX_DIR)

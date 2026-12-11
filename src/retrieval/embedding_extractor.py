@@ -7,27 +7,18 @@ Output: a single .pt file containing:
     - sample_tokens: list of N strings
     - metadata: dict (checkpoint path, model config, dataset version)
 
-Usage in Colab (with NuScenesPairs and DualEncoder already in namespace):
-    from src.retrieval.embedding_extractor import extract_embeddings
-    extract_embeddings(
-        checkpoint_path='/content/drive/MyDrive/edgeminer/checkpoints/best.pt',
-        dataroot='/content/data/nuscenes',
-        output_path='/content/drive/MyDrive/edgeminer/embeddings/all.pt',
-    )
+Usage: see scripts/build_index.py, which calls extract_embeddings() and then
+builds the FAISS index.
 """
 
 from pathlib import Path
-from typing import Optional
 
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-try:
-    from src.data.nuscenes_loader import NuScenesPairs
-    from src.models.dual_encoder import DualEncoder
-except ImportError:
-    pass  # Assume classes are in Colab namespace
+from src.data.nuscenes_loader import NuScenesPairs
+from src.models.dual_encoder import DualEncoder
 
 
 @torch.no_grad()
@@ -39,7 +30,7 @@ def extract_embeddings(
     batch_size: int = 32,
     num_workers: int = 2,
     embed_dim: int = 256,
-    device: Optional[str] = None,
+    device: str | None = None,
 ) -> dict:
     """
     Run the trained dual encoder over every sample and save embeddings.
@@ -54,7 +45,8 @@ def extract_embeddings(
     print(f"Loading checkpoint from: {checkpoint_path}")
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
 
-    model = DualEncoder(embed_dim=embed_dim, freeze_image_backbone=True).to(device)
+    model_cfg = ckpt.get("config", {}).get("model", {"embed_dim": embed_dim})
+    model = DualEncoder(**model_cfg).to(device)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
 
@@ -67,13 +59,14 @@ def extract_embeddings(
               f"R@10={m.get('recall@10', 0):.3f}")
 
     # ---- Load full dataset (no train/val split — we embed everything) ----
-    dataset = NuScenesPairs(dataroot=dataroot, version=version)
+    # deterministic=True: fixed LiDAR point sampling, so embeddings are reproducible
+    dataset = NuScenesPairs(dataroot=dataroot, version=version, deterministic=True)
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
         shuffle=False,  # CRITICAL: preserve order so tokens line up with embeddings
         num_workers=num_workers,
-        pin_memory=True,
+        pin_memory=device == "cuda",
     )
     print(f"Extracting embeddings for {len(dataset)} samples...")
 
@@ -116,10 +109,3 @@ def extract_embeddings(
 
     return output
 
-
-if __name__ == "__main__":
-    extract_embeddings(
-        checkpoint_path="/content/drive/MyDrive/edgeminer/checkpoints/best.pt",
-        dataroot="/content/data/nuscenes",
-        output_path="/content/drive/MyDrive/edgeminer/embeddings/all.pt",
-    )

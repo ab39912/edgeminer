@@ -1,5 +1,5 @@
 # Data
-data/
+/data/
 *.bin
 *.pcd
 
@@ -33,3 +33,6 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Pipeline outputs
+artifacts/

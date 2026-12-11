@@ -10,26 +10,14 @@ We use COCO-pretrained YOLOv8l because:
   - Pretrained weights are public and reproducible
   - Single-model inference (no ensemble needed for v1)
 
-Usage in Colab:
-    from src.active_learning.detector import run_detector_over_dataset
-    detections = run_detector_over_dataset(
-        dataroot='/content/data/nuscenes',
-        output_path='/content/drive/MyDrive/edgeminer/detections/yolov8l.pt',
-    )
+Usage:
+    python -m src.active_learning.detector --config configs/default.yaml
 """
 
 from pathlib import Path
-from typing import Optional
 
 import torch
 from tqdm import tqdm
-from PIL import Image
-
-try:
-    from nuscenes.nuscenes import NuScenes
-except ImportError:
-    pass
-
 
 # COCO classes we care about for driving scenes. YOLOv8 outputs COCO class IDs.
 # Index is the COCO class id, value is the human-readable label.
@@ -49,8 +37,8 @@ def load_yolo_model(model_size: str = "yolov8l.pt"):
     """Load a pretrained YOLOv8 model via ultralytics."""
     try:
         from ultralytics import YOLO
-    except ImportError:
-        raise ImportError("ultralytics not installed. In Colab: !pip install ultralytics -q")
+    except ImportError as err:
+        raise ImportError("ultralytics is not installed: pip install ultralytics") from err
 
     model = YOLO(model_size)
     return model
@@ -64,7 +52,7 @@ def run_detector_over_dataset(
     camera_channel: str = "CAM_FRONT",
     model_size: str = "yolov8l.pt",
     confidence_threshold: float = 0.05,  # low to capture uncertain detections too
-    device: Optional[str] = None,
+    device: str | None = None,
 ) -> dict:
     """
     Run YOLOv8 over every front-camera image in the dataset.
@@ -87,6 +75,8 @@ def run_detector_over_dataset(
 
     model = load_yolo_model(model_size)
     print(f"Loaded {model_size}")
+
+    from nuscenes.nuscenes import NuScenes
 
     nusc = NuScenes(version=version, dataroot=dataroot, verbose=False)
     print(f"Processing {len(nusc.sample)} samples...")
@@ -150,8 +140,25 @@ def run_detector_over_dataset(
     return detections
 
 
-if __name__ == "__main__":
+
+def main() -> None:
+    import argparse
+
+    from src.config import add_config_args, load_config
+
+    parser = argparse.ArgumentParser(description="Run YOLOv8 over nuScenes and save detections.")
+    add_config_args(parser)
+    args = parser.parse_args()
+    cfg = load_config(args.config, args.overrides)
     run_detector_over_dataset(
-        dataroot="/content/data/nuscenes",
-        output_path="/content/drive/MyDrive/edgeminer/detections/yolov8l.pt",
+        dataroot=cfg["data"]["dataroot"],
+        output_path=cfg["paths"]["detections"],
+        version=cfg["data"]["version"],
+        camera_channel=cfg["data"]["camera_channel"],
+        model_size=cfg["detector"]["weights"],
+        confidence_threshold=cfg["detector"]["confidence_threshold"],
     )
+
+
+if __name__ == "__main__":
+    main()
