@@ -70,7 +70,7 @@ Share of all 1,372 missed objects caught by labeling a given share of the 404 fr
 - **The uncertainty score tracks the detector's miss *rate*, not the *number* of misses.** It correlates with per-frame recall (ρ = −0.29: uncertain frames have lower recall) but barely with miss count (ρ = 0.04). Miss count is dominated by how crowded a frame is, and an average-confidence score does not see objects the detector never proposed.
 - **The gain comes from diversity, not from uncertainty.** Spreading frames across drives beats random at every budget, while pure uncertainty ranking does worse than random below 20%.
 - **The oracle shows the headroom:** a perfect ranker would catch 30% of misses at a 10% budget. Closing that gap needs a signal that targets *missing* detections, such as LiDAR clusters with no matching 2D box (see Roadmap).
-- **Small sample:** 404 frames from 10 drives. The chart's grey band is the 5–95% range of random sampling. Treat the multipliers as direction, not precision.
+- **Small sample:** 404 frames from 10 drives, and the chart shows the random baseline's mean only. Treat the multipliers as direction, not precision; `scripts/evaluate_mining.py` also writes the 5–95% range of random sampling to `mining_eval.json`.
 
 ### 2. Cross-modal retrieval (`python -m src.training.train`)
 
