@@ -9,7 +9,8 @@ EdgeMiner ranks camera/LiDAR frames for labeling, groups them into batches that 
 **What the measurements showed (nuScenes mini, 404 frames, 3,068 ground-truth objects):**
 
 - **Ranking by detector confidence alone did not beat random sampling** at finding missed objects (Spearman ρ = 0.04 between the uncertainty score and misses per frame; 0.90× random at a 10% budget).
-- **Spreading the budget across drives did:** diversity-aware selection caught **12.9%** of all misses with 10% of the frames, compared with **9.9%** for random (**1.3×**), and its batches covered all 10 drives instead of repeating near-identical frames.
+- **Spreading the budget across drives did, by more than chance:** diversity-aware selection caught **13.1%** of all misses with 10% of the frames, above the 5–95% range of random sampling (7.7–12.2%). It stayed above that range at every budget from 5% to 50%, and its batches covered all 10 drives.
+- **A LiDAR-based "missed object" signal did not work as built.** It flagged 7.5 of the 10.6 LiDAR objects in view in every frame as unexplained, mostly poles, barriers and vegetation, so it measured scene clutter rather than detector misses (ρ = −0.15).
 - **The original retrieval result was a data leak.** Recall@5 fell from 97.5% to **13%** (chance: 6%) once validation used drives never seen in training.
 
 These are small-sample results. The point of the project is the evaluation harness: it shows which parts of a mining pipeline earn their place and which only look convincing.
@@ -38,7 +39,9 @@ A self-driving perception model improves fastest when it is retrained on the sce
 
 1. **Embed.** A camera tower (frozen DINOv2 ViT-S/14 + trained head) and a LiDAR tower (PointNet) are trained with symmetric InfoNCE so both modalities share one embedding space.
 2. **Index.** FAISS supports image→image, LiDAR→LiDAR and cross-modal search.
-3. **Score.** A COCO-pretrained YOLOv8-L runs over every front-camera frame; five confidence signals are combined into one uncertainty score.
+3. **Score.** A COCO-pretrained YOLOv8-L runs over every front-camera frame. Two signals per frame:
+   - *Uncertainty*: five confidence statistics combined into one score.
+   - *LiDAR gaps*: ground-filtered LiDAR points are clustered into objects, projected into the image, and counted when no detection box covers them. This targets objects the detector never proposed, which a confidence score cannot see. (`src/active_learning/lidar_gaps.py`)
 4. **Select.** Frames are chosen by uncertainty plus a k-center diversity term, with a per-drive cap so one batch covers several drives.
 5. **Validate.** nuScenes 3D boxes are projected into the camera, matched to detections (IoU ≥ 0.5, same class, visibility ≥ 40%), and the real misses in each frame are compared with the ranking.
 
@@ -50,27 +53,38 @@ Produced by the scripts in the Quickstart. Validation uses the **official nuScen
 
 ### 1. Does the selection find real detector misses? (`scripts/evaluate_mining.py`)
 
-Share of all 1,372 missed objects caught by labeling a given share of the 404 frames:
+Five methods, fixed before the run. The table gives the share of all 1,372 missed objects caught by labeling a given share of the 404 frames, with the multiple of random in brackets:
 
-| Labeling budget | Random | Top-k uncertainty | Diverse selection | Oracle (upper bound) |
-|---:|---:|---:|---:|---:|
-| 2% (8 frames) | 2.0% | 0.9% (0.44×) | 2.1% (1.07×) | 8.7% |
-| 5% (20) | 4.9% | 2.6% (0.52×) | 6.9% (1.40×) | 18.7% |
-| 10% (40) | 9.9% | 8.9% (0.90×) | **12.9% (1.30×)** | 30.1% |
-| 20% (81) | 20.1% | 22.5% (1.12×) | 25.4% (1.27×) | 48.5% |
-| 30% (121) | 29.9% | 32.9% (1.10×) | 37.7% (1.26×) | 62.8% |
-| 50% (202) | 50.1% | 52.3% (1.05×) | 58.5% (1.17×) | 83.4% |
+| Budget | Random (5–95%) | Top-k uncertainty | Diverse (uncertainty) | Top-k LiDAR gaps | Top-k combined | Diverse (combined) | Oracle |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2% (8 frames) | 2.0% (1.1–3.1) | 0.9% (0.44×) | 1.4% (0.70×) | **3.4% (1.73×)** | 1.6% (0.81×) | 2.2% (1.10×) | 8.7% |
+| 5% (20) | 4.9% (3.4–6.6) | 2.6% (0.52×) | **6.8% (1.37×)** | 5.6% (1.13×) | 3.6% (0.74×) | 5.3% (1.07×) | 18.7% |
+| 10% (40) | 9.9% (7.7–12.2) | 8.9% (0.90×) | **13.1% (1.33×)** | 11.2% (1.13×) | 9.4% (0.95×) | **12.7% (1.28×)** | 30.1% |
+| 20% (81) | 20.1% (17.4–22.8) | 22.5% (1.12×) | **25.1% (1.25×)** | 19.6% (0.98×) | **23.0% (1.15×)** | **25.2% (1.26×)** | 48.5% |
+| 30% (121) | 29.9% (26.7–33.2) | 32.9% (1.10×) | **37.4% (1.25×)** | 31.5% (1.05×) | 32.9% (1.10×) | **37.2% (1.24×)** | 62.8% |
+| 50% (202) | 50.1% (46.6–53.6) | 52.3% (1.05×) | **58.0% (1.16×)** | 47.5% (0.95×) | 50.7% (1.01×) | **54.5% (1.09×)** | 83.4% |
+
+Bold: above the 95th percentile of 200 random draws.
 
 ![Budget curve](notebooks/figures/budget_curve.png)
 
-**How redundant is a 10% batch?** Top-k picks come from 8 drives (mean pairwise cosine 0.16); diverse picks cover all 10 drives (0.04).
+| Correlation with real misses per frame (Spearman) | With misses | With frame recall |
+|---|---:|---:|
+| Uncertainty | 0.04 | −0.29 |
+| LiDAR gaps | −0.15 | −0.07 |
+| Combined (rank average) | −0.08 | −0.21 |
+
+**How redundant is a 10% batch?** Top-k uncertainty picks come from 8 drives (mean pairwise cosine 0.19), top-k LiDAR gaps from 7 (0.21); diverse selection covers all 10 (0.06).
 
 **Reading the result:**
 
-- **The uncertainty score tracks the detector's miss *rate*, not the *number* of misses.** It correlates with per-frame recall (ρ = −0.29: uncertain frames have lower recall) but barely with miss count (ρ = 0.04). Miss count is dominated by how crowded a frame is, and an average-confidence score does not see objects the detector never proposed.
-- **The gain comes from diversity, not from uncertainty.** Spreading frames across drives beats random at every budget, while pure uncertainty ranking does worse than random below 20%.
-- **The oracle shows the headroom:** a perfect ranker would catch 30% of misses at a 10% budget. Closing that gap needs a signal that targets *missing* detections, such as LiDAR clusters with no matching 2D box (see Roadmap).
-- **Small sample:** 404 frames from 10 drives, and the chart shows the random baseline's mean only. Treat the multipliers as direction, not precision; `scripts/evaluate_mining.py` also writes the 5–95% range of random sampling to `mining_eval.json`.
+- **Diversity is the component that works.** Diverse selection is above the random range at every budget from 5% to 50%; the other methods clear it at most once, and only just. Pure uncertainty ranking is below random until about 20%.
+- **The uncertainty score tracks the detector's miss *rate*, not the *number* of misses.** It correlates with per-frame recall (ρ = −0.29) but not with miss count (ρ = 0.04). An average-confidence score cannot see objects the detector never proposed.
+- **The LiDAR-gap signal targeted those unproposed objects, but as built it fires on almost everything.** 100% of frames have gaps, averaging 7.5 of 10.6 LiDAR clusters. Most clusters are static structure (poles, barriers, vegetation, building edges) that the COCO detector is not supposed to find, so the count follows clutter, not misses, and correlates slightly negatively with them. It is strongly anti-correlated with false positives (ρ = −0.43): it fires most where the detector reports little at all. Its 1.73× at 2% is 8 frames and only just outside the random range; it does not hold at larger budgets.
+- **Combining a noisy signal with uncertainty made it worse, not better.** The combined score is below uncertainty-plus-diversity at small budgets.
+- **The oracle shows the headroom:** a perfect ranker would catch 30% of misses at a 10% budget, against 13% for the best method here.
+
+I did not tune the LiDAR-gap thresholds after seeing these numbers; tuning and testing on the same 404 frames would overfit them. See Roadmap for the next version.
 
 ### 2. Cross-modal retrieval (`python -m src.training.train`)
 
@@ -105,7 +119,9 @@ An earlier version of this project reported **Recall@5 = 97.5%**. That validatio
 
 **Measure against ground truth, not against a plot.** A UMAP where uncertain frames cluster together looked like evidence that uncertainty finds failures. Counting real misses showed it does not, at least for this score. (`src/evaluation/`)
 
-**Diversity over raw uncertainty.** The selector trades uncertainty against distance to already-chosen frames and caps frames per drive. On this data that was the component that beat random. `mining.uncertainty_weight` controls the tradeoff. (`src/active_learning/selection.py`)
+**Diversity over raw uncertainty.** The selector trades uncertainty against distance to already-chosen frames and caps frames per drive. On this data it was the only component that beat random by more than chance. `mining.uncertainty_weight` controls the tradeoff. (`src/active_learning/selection.py`)
+
+**Methods fixed before the run, and all reported.** The five methods in the mining table were chosen before the LiDAR-gap evaluation ran, including the one that failed. Score ties are broken randomly; breaking them by dataset order would have silently picked consecutive frames from one drive.
 
 **Report what was quantized.** A speedup on 1.5% of the weights is not comparable with a speedup on 96.5%, so the table lists both.
 
@@ -186,7 +202,8 @@ notebooks/          exploration only; src/ is the source of truth
 
 ## Roadmap
 
-- [ ] A signal for *missing* detections: LiDAR clusters with no matching 2D box, and camera/LiDAR disagreement
+- [x] A signal for *missing* detections: LiDAR clusters with no matching 2D box (implemented and evaluated: fires on static clutter, does not beat random)
+- [ ] LiDAR gaps v2: keep only object-sized clusters that move between sweeps, tune on mini, evaluate on trainval
 - [ ] Full nuScenes trainval (850 scenes) for the encoder and the mining evaluation
 - [ ] Retraining loop: fine-tune the detector on mined vs. random batches of equal size and compare mAP per label
 - [ ] Budget in labeling cost (objects per frame) as well as frames

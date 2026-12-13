@@ -4,6 +4,13 @@ Validate the mining pipeline against nuScenes ground truth.
 Question answered: if we label the frames EdgeMiner ranks highest, do we catch
 more real detector errors than if we labeled random frames?
 
+Methods compared (fixed in advance, all reported):
+    Top-k uncertainty      - detector-confidence score only
+    Diverse (uncertainty)  - same score + k-center diversity and a per-drive cap
+    Top-k LiDAR gaps       - LiDAR objects in view that no detection explains
+    Top-k combined         - mean of the two scores' percentile ranks
+    Diverse (combined)     - combined score + diversity and per-drive cap
+
 Inputs (produced earlier in the pipeline):
     paths.detections  - YOLO detections per sample (src/active_learning/detector.py)
     paths.embeddings  - scene embeddings (scripts/build_index.py)
@@ -28,13 +35,14 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.active_learning.lidar_gaps import GapConfig, frame_gaps, lidar_points_for_camera  # noqa: E402
 from src.active_learning.selection import batch_report, select_diverse, select_top_k  # noqa: E402
 from src.active_learning.uncertainty import compute_dataset_uncertainty  # noqa: E402
 from src.config import add_config_args, load_config  # noqa: E402
 from src.data.splits import sample_to_scene  # noqa: E402
 from src.evaluation.gt_projection import project_sample_gt  # noqa: E402
 from src.evaluation.matching import match_frame  # noqa: E402
-from src.evaluation.mining_eval import budget_curve, spearman  # noqa: E402
+from src.evaluation.mining_eval import budget_curve, rankdata, spearman  # noqa: E402
 
 FRACTIONS = (0.02, 0.05, 0.10, 0.20, 0.30, 0.50)
 
@@ -59,6 +67,76 @@ def per_frame_errors(nusc, tokens, detections, cfg) -> dict:
             "recall": np.array(recalls, float), "num_gt": np.array(n_gt, float)}
 
 
+def compute_gaps(nusc, tokens, detections, cfg, cache: Path) -> list:
+    """Per-frame LiDAR-gap stats, cached because loading every sweep takes a minute."""
+    gap_cfg = GapConfig(score_threshold=cfg["detector"]["match_score_threshold"],
+                        **cfg.get("lidar_gaps", {}))
+    if cache.exists():
+        cached = json.loads(cache.read_text())
+        if cached.get("config") == vars(gap_cfg) and set(cached["frames"]) >= set(tokens):
+            return [cached["frames"][t] for t in tokens]
+    frames = {}
+    for tok in tokens:
+        pts, uv, in_img = lidar_points_for_camera(nusc, tok, cfg["data"]["camera_channel"], gap_cfg.min_depth)
+        d = detections[tok]
+        frames[tok] = frame_gaps(pts, uv, in_img, np.asarray(d["boxes"]), np.asarray(d["confidences"]), gap_cfg)
+    cache.write_text(json.dumps({"config": vars(gap_cfg), "frames": frames}, indent=1))
+    return [frames[t] for t in tokens]
+
+
+def build_report(uncertainty, gaps: list, errors: dict, embeddings: np.ndarray, groups: list, mining: dict) -> dict:
+    """All scoring, selection and comparison. Pure NumPy, so it is unit-tested without the dataset."""
+    n = len(uncertainty)
+    # Tiny seeded jitter breaks ties randomly; otherwise tied frames would be taken
+    # in dataset order, i.e. consecutive frames of one drive.
+    jitter = np.random.default_rng(mining.get("seed", 0)).uniform(0, 1e-9, n)
+    raw = {
+        "uncertainty": np.asarray(uncertainty, dtype=float),
+        "lidar_gaps": np.array([g["gaps"] for g in gaps], dtype=float),
+    }
+    raw["combined"] = (rankdata(raw["uncertainty"]) + rankdata(raw["lidar_gaps"])) / (2 * n)
+    scores = {k: v + jitter for k, v in raw.items()}
+
+    def diverse(score, frac):
+        k = max(1, int(round(frac * n)))
+        return select_diverse(score, embeddings, k, groups=groups, max_per_group=mining["max_per_scene"],
+                              uncertainty_weight=mining["uncertainty_weight"])
+
+    trials = mining["random_trials"]
+    miss = errors["misses"]
+    curves = {
+        "Top-k uncertainty": budget_curve(scores["uncertainty"], miss, FRACTIONS, trials=trials),
+        "Diverse (uncertainty)": budget_curve(scores["uncertainty"], miss, FRACTIONS, trials=trials,
+                                              selections={f: diverse(scores["uncertainty"], f) for f in FRACTIONS}),
+        "Top-k LiDAR gaps": budget_curve(scores["lidar_gaps"], miss, FRACTIONS, trials=trials),
+        "Top-k combined": budget_curve(scores["combined"], miss, FRACTIONS, trials=trials),
+        "Diverse (combined)": budget_curve(scores["combined"], miss, FRACTIONS, trials=trials,
+                                           selections={f: diverse(scores["combined"], f) for f in FRACTIONS}),
+    }
+    k = max(1, int(round(mining["budget_fraction"] * n)))
+    report = {
+        "num_frames": n,
+        "total_gt_objects": int(errors["num_gt"].sum()),
+        "total_misses": int(miss.sum()),
+        "spearman": {name: {"misses": spearman(v, miss), "recall": spearman(v, errors["recall"]),
+                            "false_positives": spearman(v, errors["false_positives"])}
+                     for name, v in raw.items()},
+        "curves": curves,
+        "batch_redundancy": {
+            "Top-k uncertainty": batch_report(select_top_k(scores["uncertainty"], k), embeddings, groups),
+            "Top-k LiDAR gaps": batch_report(select_top_k(scores["lidar_gaps"], k), embeddings, groups),
+            "Diverse (combined)": batch_report(diverse(scores["combined"], mining["budget_fraction"]),
+                                               embeddings, groups),
+        },
+        "lidar_gap_summary": {
+            "mean_clusters": float(np.mean([g["lidar_clusters"] for g in gaps])),
+            "mean_gaps": float(raw["lidar_gaps"].mean()),
+            "frames_with_gaps": float((raw["lidar_gaps"] > 0).mean()),
+        },
+    }
+    return report
+
+
 def plot_curves(curves: dict, path: Path) -> None:
     import matplotlib
     matplotlib.use("Agg")
@@ -66,16 +144,16 @@ def plot_curves(curves: dict, path: Path) -> None:
 
     first = next(iter(curves.values()))
     x = [100 * r["budget_fraction"] for r in first]
-    fig, ax = plt.subplots(figsize=(7, 4.5))
+    fig, ax = plt.subplots(figsize=(7.5, 4.8))
     ax.fill_between(x, [100 * r["random_p05"] for r in first], [100 * r["random_p95"] for r in first],
-                    color="0.85", label="Random (5-95%)")
+                    color="0.88", label="Random (5-95%)")
     ax.plot(x, [100 * r["random"] for r in first], color="0.4", ls="--", label="Random (mean)")
     for name, rows in curves.items():
-        ax.plot(x, [100 * r["method"] for r in rows], marker="o", label=name)
+        ax.plot(x, [100 * r["method"] for r in rows], marker="o", ms=4, label=name)
     ax.plot(x, [100 * r["oracle"] for r in first], color="k", ls=":", label="Oracle (upper bound)")
     ax.set_xlabel("Labeling budget (% of frames)")
     ax.set_ylabel("Real detector misses caught (%)")
-    ax.set_title("Frames chosen by EdgeMiner vs. random sampling")
+    ax.set_title("Frames chosen by each method vs. random sampling")
     ax.grid(alpha=0.3)
     ax.legend(fontsize=8)
     fig.tight_layout()
@@ -83,27 +161,32 @@ def plot_curves(curves: dict, path: Path) -> None:
 
 
 def to_markdown(report: dict) -> str:
+    names = list(report["curves"])
     lines = [
         f"Frames evaluated: {report['num_frames']} | total GT objects: {report['total_gt_objects']} "
         f"| total misses: {report['total_misses']}",
         "",
-        f"Spearman(uncertainty, misses per frame) = {report['spearman_uncertainty_vs_misses']:.3f}",
-        f"Spearman(uncertainty, frame recall) = {report['spearman_uncertainty_vs_recall']:.3f}",
-        "",
-        "| Budget | Frames | Random | Top-k uncertainty | Diverse (k-center + scene cap) | Oracle |",
-        "|---:|---:|---:|---:|---:|---:|",
+        "Spearman correlation with misses per frame / with frame recall:",
     ]
-    top, div = report["curves"]["Top-k uncertainty"], report["curves"]["Diverse"]
-    for a, b in zip(top, div):
+    for key, label in (("uncertainty", "uncertainty"), ("lidar_gaps", "LiDAR gaps"), ("combined", "combined")):
+        c = report["spearman"][key]
+        lines.append(f"- {label}: {c['misses']:.3f} / {c['recall']:.3f}")
+    lines += ["", "| Budget | Frames | Random (5-95%) | " + " | ".join(names) + " | Oracle |",
+              "|---:|---:|---:|" + "---:|" * len(names) + "---:|"]
+    for i, base in enumerate(report["curves"][names[0]]):
+        cells = [f"{100 * report['curves'][n][i]['method']:.1f}% ({report['curves'][n][i]['lift_vs_random']:.2f}x)"
+                 for n in names]
         lines.append(
-            f"| {100 * a['budget_fraction']:.0f}% | {a['frames']} | {100 * a['random']:.1f}% "
-            f"| {100 * a['method']:.1f}% ({a['lift_vs_random']:.2f}x) "
-            f"| {100 * b['method']:.1f}% ({b['lift_vs_random']:.2f}x) | {100 * a['oracle']:.1f}% |"
+            f"| {100 * base['budget_fraction']:.0f}% | {base['frames']} | {100 * base['random']:.1f}% "
+            f"({100 * base['random_p05']:.1f}-{100 * base['random_p95']:.1f}) | " + " | ".join(cells)
+            + f" | {100 * base['oracle']:.1f}% |"
         )
-    r = report["batch_redundancy"]
-    lines += ["", "Labeling batch at the configured budget:",
-              f"- Top-k: {r['top_k']['unique_scenes']} scenes, mean pairwise cosine {r['top_k']['mean_pairwise_cosine']:.3f}",
-              f"- Diverse: {r['diverse']['unique_scenes']} scenes, mean pairwise cosine {r['diverse']['mean_pairwise_cosine']:.3f}"]
+    lines += ["", "Labeling batch at the configured budget:"]
+    for name, r in report["batch_redundancy"].items():
+        lines.append(f"- {name}: {r['unique_scenes']} scenes, mean pairwise cosine {r['mean_pairwise_cosine']:.3f}")
+    g = report["lidar_gap_summary"]
+    lines += ["", f"LiDAR gaps: {g['mean_clusters']:.1f} objects in view per frame, {g['mean_gaps']:.1f} unexplained "
+                  f"({100 * g['frames_with_gaps']:.0f}% of frames have at least one)"]
     return "\n".join(lines) + "\n"
 
 
@@ -116,6 +199,8 @@ def main() -> None:
     args = parser.parse_args()
     cfg = load_config(args.config, args.overrides)
     d, paths, mining = cfg["data"], cfg["paths"], cfg["mining"]
+    out = Path(paths["reports"])
+    out.mkdir(parents=True, exist_ok=True)
 
     nusc = NuScenes(version=d["version"], dataroot=d["dataroot"], verbose=False)
     detections = torch.load(paths["detections"], map_location="cpu", weights_only=False)["detections"]
@@ -124,44 +209,21 @@ def main() -> None:
     embeddings = emb_data["image_embeddings"].numpy()
 
     unc = compute_dataset_uncertainty(detections)
-    scores = np.array([unc[t]["composite_score"] for t in tokens])
     errors = per_frame_errors(nusc, tokens, detections, cfg)
+    gaps = compute_gaps(nusc, tokens, detections, cfg, out / "lidar_gaps.json")
     scene_of = sample_to_scene(nusc)
     groups = [scene_of[t] for t in tokens]
 
-    def diverse(frac):
-        k = max(1, int(round(frac * len(tokens))))
-        return select_diverse(scores, embeddings, k, groups=groups,
-                              max_per_group=mining["max_per_scene"],
-                              uncertainty_weight=mining["uncertainty_weight"])
+    report = build_report(
+        uncertainty=np.array([unc[t]["composite_score"] for t in tokens]),
+        gaps=gaps, errors=errors, embeddings=embeddings, groups=groups, mining=mining,
+    )
+    report["config"] = {"detector": cfg["detector"], "mining": mining, "data": d,
+                        "lidar_gaps": cfg.get("lidar_gaps", {})}
 
-    trials = mining["random_trials"]
-    curves = {
-        "Top-k uncertainty": budget_curve(scores, errors["misses"], FRACTIONS, trials=trials),
-        "Diverse": budget_curve(scores, errors["misses"], FRACTIONS, trials=trials,
-                                selections={f: diverse(f) for f in FRACTIONS}),
-    }
-    k = max(1, int(round(mining["budget_fraction"] * len(tokens))))
-    report = {
-        "num_frames": len(tokens),
-        "total_gt_objects": int(errors["num_gt"].sum()),
-        "total_misses": int(errors["misses"].sum()),
-        "spearman_uncertainty_vs_misses": spearman(scores, errors["misses"]),
-        "spearman_uncertainty_vs_recall": spearman(scores, errors["recall"]),
-        "spearman_uncertainty_vs_false_positives": spearman(scores, errors["false_positives"]),
-        "curves": curves,
-        "batch_redundancy": {
-            "top_k": batch_report(select_top_k(scores, k), embeddings, groups),
-            "diverse": batch_report(diverse(mining["budget_fraction"]), embeddings, groups),
-        },
-        "config": {"detector": cfg["detector"], "mining": mining, "data": d},
-    }
-
-    out = Path(paths["reports"])
-    out.mkdir(parents=True, exist_ok=True)
     (out / "mining_eval.json").write_text(json.dumps(report, indent=2))
     (out / "mining_eval.md").write_text(to_markdown(report))
-    plot_curves(curves, out / "budget_curve.png")
+    plot_curves(report["curves"], out / "budget_curve.png")
     print(to_markdown(report))
     print(f"Wrote {out / 'mining_eval.json'}, {out / 'mining_eval.md'}, {out / 'budget_curve.png'}")
 
