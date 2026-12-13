@@ -31,6 +31,7 @@ paths:
   index_dir: artifacts/index
   detections: artifacts/detections/yolov8l.pt
   reports: artifacts/reports
+  tracks: artifacts/tracking/tracks.json
 
 detector:
   weights: yolov8l.pt
@@ -53,3 +54,9 @@ lidar_gaps:                    # LiDAR objects in view that no detection explain
   min_points: 8
   max_extent: 12.0             # wider clusters are walls/buildings
   covered_fraction: 0.5        # share of a cluster's image points a detection box must cover
+
+tracking:                      # Kalman tracker in the global ground plane
+  min_hits: 2                  # matches before a track counts
+  max_misses: 2                # keyframes a track survives unmatched (1 s at 2 Hz)
+  accel_std: 3.0               # m/s^2
+  meas_std: 0.7                # m, noise of a LiDAR-lifted position
