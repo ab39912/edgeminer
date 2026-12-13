@@ -57,10 +57,10 @@ Five methods, fixed before the run. The table gives the share of all 1,372 misse
 
 | Budget | Random (5–95%) | Top-k uncertainty | Diverse (uncertainty) | Top-k LiDAR gaps | Top-k combined | Diverse (combined) | Oracle |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 2% (8 frames) | 2.0% (1.1–3.1) | 0.9% (0.44×) | 1.4% (0.70×) | 3.4% (1.73×) | 1.6% (0.81×) | 2.2% (1.10×) | 8.7% |
+| 2% (8 frames) | 2.0% (1.1–3.1) | 0.9% (0.44×) | 1.4% (0.70×) | **3.4% (1.73×)** | 1.6% (0.81×) | 2.2% (1.10×) | 8.7% |
 | 5% (20) | 4.9% (3.4–6.6) | 2.6% (0.52×) | **6.8% (1.37×)** | 5.6% (1.13×) | 3.6% (0.74×) | 5.3% (1.07×) | 18.7% |
 | 10% (40) | 9.9% (7.7–12.2) | 8.9% (0.90×) | **13.1% (1.33×)** | 11.2% (1.13×) | 9.4% (0.95×) | **12.7% (1.28×)** | 30.1% |
-| 20% (81) | 20.1% (17.4–22.8) | 22.5% (1.12×) | **25.1% (1.25×)** | 19.6% (0.98×) | 23.0% (1.15×) | **25.2% (1.26×)** | 48.5% |
+| 20% (81) | 20.1% (17.4–22.8) | 22.5% (1.12×) | **25.1% (1.25×)** | 19.6% (0.98×) | **23.0% (1.15×)** | **25.2% (1.26×)** | 48.5% |
 | 30% (121) | 29.9% (26.7–33.2) | 32.9% (1.10×) | **37.4% (1.25×)** | 31.5% (1.05×) | 32.9% (1.10×) | **37.2% (1.24×)** | 62.8% |
 | 50% (202) | 50.1% (46.6–53.6) | 52.3% (1.05×) | **58.0% (1.16×)** | 47.5% (0.95×) | 50.7% (1.01×) | **54.5% (1.09×)** | 83.4% |
 
@@ -78,9 +78,9 @@ Bold: above the 95th percentile of 200 random draws.
 
 **Reading the result:**
 
-- **Diversity is the component that works.** It is the only method above the random range at most budgets. Pure uncertainty ranking is below random until about 20%.
+- **Diversity is the component that works.** Diverse selection is above the random range at every budget from 5% to 50%; the other methods clear it at most once, and only just. Pure uncertainty ranking is below random until about 20%.
 - **The uncertainty score tracks the detector's miss *rate*, not the *number* of misses.** It correlates with per-frame recall (ρ = −0.29) but not with miss count (ρ = 0.04). An average-confidence score cannot see objects the detector never proposed.
-- **The LiDAR-gap signal targeted those unproposed objects, but as built it fires on almost everything.** 100% of frames have gaps, averaging 7.5 of 10.6 LiDAR clusters. Most clusters are static structure (poles, barriers, vegetation, building edges) that the COCO detector is not supposed to find, so the count follows clutter, not misses, and correlates slightly negatively with them. Its 1.73× at 2% is 8 frames and only just outside the random range; it does not hold at larger budgets.
+- **The LiDAR-gap signal targeted those unproposed objects, but as built it fires on almost everything.** 100% of frames have gaps, averaging 7.5 of 10.6 LiDAR clusters. Most clusters are static structure (poles, barriers, vegetation, building edges) that the COCO detector is not supposed to find, so the count follows clutter, not misses, and correlates slightly negatively with them. It is strongly anti-correlated with false positives (ρ = −0.43): it fires most where the detector reports little at all. Its 1.73× at 2% is 8 frames and only just outside the random range; it does not hold at larger budgets.
 - **Combining a noisy signal with uncertainty made it worse, not better.** The combined score is below uncertainty-plus-diversity at small budgets.
 - **The oracle shows the headroom:** a perfect ranker would catch 30% of misses at a 10% budget, against 13% for the best method here.
 
