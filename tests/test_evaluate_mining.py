@@ -56,3 +56,12 @@ def test_ties_are_not_broken_by_dataset_order():
     report = em.build_report(unc, flat, errors, emb, groups, MINING)
     # With dataset-order tie-breaking, the 10% batch would be the first 40 frames = one drive.
     assert report["batch_redundancy"]["Top-k LiDAR gaps"]["unique_scenes"] > 3
+
+
+def test_track_gaps_add_two_methods():
+    unc, gaps, errors, emb, groups = synthetic()
+    track = (errors["misses"] > 3).astype(float)            # informative by construction
+    report = em.build_report(unc, gaps, errors, emb, groups, MINING, track_gaps=track)
+    assert {"Top-k track gaps", "Diverse (track gaps)"} <= set(report["curves"])
+    assert report["spearman"]["track_gaps"]["misses"] > 0.3
+    assert "track gaps" in em.to_markdown(report)

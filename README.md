@@ -42,8 +42,9 @@ A self-driving perception model improves fastest when it is retrained on the sce
 3. **Score.** A COCO-pretrained YOLOv8-L runs over every front-camera frame. Two signals per frame:
    - *Uncertainty*: five confidence statistics combined into one score.
    - *LiDAR gaps*: ground-filtered LiDAR points are clustered into objects, projected into the image, and counted when no detection box covers them. This targets objects the detector never proposed, which a confidence score cannot see. (`src/active_learning/lidar_gaps.py`)
-4. **Select.** Frames are chosen by uncertainty plus a k-center diversity term, with a per-drive cap so one batch covers several drives.
-5. **Validate.** nuScenes 3D boxes are projected into the camera, matched to detections (IoU ≥ 0.5, same class, visibility ≥ 40%), and the real misses in each frame are compared with the ranking.
+4. **Track.** Each detection is lifted to a 3D position with the LiDAR points inside its box, and objects are followed through each drive with a constant-velocity Kalman filter and Hungarian matching in the global frame. When a tracked object goes undetected for a frame and is picked up again afterwards, that frame is flagged as a likely detector miss (a *track gap*). (`src/tracking/`)
+5. **Select.** Frames are chosen by uncertainty plus a k-center diversity term, with a per-drive cap so one batch covers several drives.
+6. **Validate.** nuScenes 3D boxes are projected into the camera, matched to detections (IoU ≥ 0.5, same class, visibility ≥ 40%), and the real misses in each frame are compared with the ranking.
 
 ---
 
@@ -160,8 +161,10 @@ pip install -r requirements.txt            # install PyTorch for your CUDA versi
 python -m src.training.train                           # 1. train dual encoder (scene split), ~25 min on a T4
 python scripts/build_index.py                          # 2. embed all frames + FAISS index
 python -m src.active_learning.detector                 # 3. run YOLOv8 over all frames
-python scripts/evaluate_mining.py                      # 4. validate selection vs. ground truth
-python scripts/benchmark_quantization.py               # 5. FP32 vs INT8 on real frames (CPU)
+python scripts/run_tracking.py                         # 4. lift detections to 3D and track them
+python scripts/evaluate_mining.py                      # 5. validate selection vs. ground truth
+python scripts/make_demo.py                            # 6. render the tracking demo (MP4 + GIF)
+python scripts/benchmark_quantization.py               # 7. FP32 vs INT8 on real frames (CPU)
 
 # Serve
 EDGEMINER_CHECKPOINT=artifacts/checkpoints/best.pt EDGEMINER_INDEX=artifacts/index \
@@ -193,9 +196,10 @@ src/
   training/         InfoNCE loss, Recall@K, training CLI
   retrieval/        embedding extraction, FAISS index
   active_learning/  detector, uncertainty scoring, diverse batch selection, failure atlas
+  tracking/         LiDAR lifting, Kalman tracker, track gaps, demo rendering
   evaluation/       GT projection, detection matching, budget curves and lift
   api/              inference engine, quantization, FastAPI service
-scripts/            build_index, evaluate_mining, benchmark_quantization
+scripts/            build_index, run_tracking, evaluate_mining, make_demo, benchmark_quantization
 tests/              unit tests (synthetic data, stub backbone, no downloads)
 notebooks/          exploration only; src/ is the source of truth
 ```
@@ -204,6 +208,7 @@ notebooks/          exploration only; src/ is the source of truth
 
 - [x] A signal for *missing* detections: LiDAR clusters with no matching 2D box (implemented and evaluated: fires on static clutter, does not beat random)
 - [ ] LiDAR gaps v2: keep only object-sized clusters that move between sweeps, tune on mini, evaluate on trainval
+- [x] Track gaps: objects a Kalman tracker follows but the detector misses for a frame (evaluation on nuScenes mini pending)
 - [ ] Full nuScenes trainval (850 scenes) for the encoder and the mining evaluation
 - [ ] Retraining loop: fine-tune the detector on mined vs. random batches of equal size and compare mAP per label
 - [ ] Budget in labeling cost (objects per frame) as well as frames

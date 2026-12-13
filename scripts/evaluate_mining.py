@@ -10,6 +10,8 @@ Methods compared (fixed in advance, all reported):
     Top-k LiDAR gaps       - LiDAR objects in view that no detection explains
     Top-k combined         - mean of the two scores' percentile ranks
     Diverse (combined)     - combined score + diversity and per-drive cap
+    Top-k track gaps       - frames where a tracked object went undetected  } only if
+    Diverse (track gaps)   - same + diversity and per-drive cap             } run_tracking.py ran
 
 Inputs (produced earlier in the pipeline):
     paths.detections  - YOLO detections per sample (src/active_learning/detector.py)
@@ -84,8 +86,14 @@ def compute_gaps(nusc, tokens, detections, cfg, cache: Path) -> list:
     return [frames[t] for t in tokens]
 
 
-def build_report(uncertainty, gaps: list, errors: dict, embeddings: np.ndarray, groups: list, mining: dict) -> dict:
-    """All scoring, selection and comparison. Pure NumPy, so it is unit-tested without the dataset."""
+def build_report(uncertainty, gaps: list, errors: dict, embeddings: np.ndarray, groups: list, mining: dict,
+                 track_gaps=None) -> dict:
+    """
+    All scoring, selection and comparison. Pure NumPy, so it is unit-tested without the dataset.
+
+    track_gaps: optional per-frame count of tracker gaps (scripts/run_tracking.py). When
+    given, two more methods fixed in advance are added: top-k and diverse on track gaps.
+    """
     n = len(uncertainty)
     # Tiny seeded jitter breaks ties randomly; otherwise tied frames would be taken
     # in dataset order, i.e. consecutive frames of one drive.
@@ -95,6 +103,8 @@ def build_report(uncertainty, gaps: list, errors: dict, embeddings: np.ndarray, 
         "lidar_gaps": np.array([g["gaps"] for g in gaps], dtype=float),
     }
     raw["combined"] = (rankdata(raw["uncertainty"]) + rankdata(raw["lidar_gaps"])) / (2 * n)
+    if track_gaps is not None:
+        raw["track_gaps"] = np.asarray(track_gaps, dtype=float)
     scores = {k: v + jitter for k, v in raw.items()}
 
     def diverse(score, frac):
@@ -113,6 +123,11 @@ def build_report(uncertainty, gaps: list, errors: dict, embeddings: np.ndarray, 
         "Diverse (combined)": budget_curve(scores["combined"], miss, FRACTIONS, trials=trials,
                                            selections={f: diverse(scores["combined"], f) for f in FRACTIONS}),
     }
+    if track_gaps is not None:
+        curves["Top-k track gaps"] = budget_curve(scores["track_gaps"], miss, FRACTIONS, trials=trials)
+        curves["Diverse (track gaps)"] = budget_curve(
+            scores["track_gaps"], miss, FRACTIONS, trials=trials,
+            selections={f: diverse(scores["track_gaps"], f) for f in FRACTIONS})
     k = max(1, int(round(mining["budget_fraction"] * n)))
     report = {
         "num_frames": n,
@@ -134,6 +149,13 @@ def build_report(uncertainty, gaps: list, errors: dict, embeddings: np.ndarray, 
             "frames_with_gaps": float((raw["lidar_gaps"] > 0).mean()),
         },
     }
+    if track_gaps is not None:
+        report["batch_redundancy"]["Top-k track gaps"] = batch_report(
+            select_top_k(scores["track_gaps"], k), embeddings, groups)
+        report["track_gap_summary"] = {
+            "total_gaps": float(raw["track_gaps"].sum()),
+            "frames_with_gaps": float((raw["track_gaps"] > 0).mean()),
+        }
     return report
 
 
@@ -168,8 +190,10 @@ def to_markdown(report: dict) -> str:
         "",
         "Spearman correlation with misses per frame / with frame recall:",
     ]
-    for key, label in (("uncertainty", "uncertainty"), ("lidar_gaps", "LiDAR gaps"), ("combined", "combined")):
-        c = report["spearman"][key]
+    labels = {"uncertainty": "uncertainty", "lidar_gaps": "LiDAR gaps", "combined": "combined",
+              "track_gaps": "track gaps"}
+    for key, c in report["spearman"].items():
+        label = labels.get(key, key)
         lines.append(f"- {label}: {c['misses']:.3f} / {c['recall']:.3f}")
     lines += ["", "| Budget | Frames | Random (5-95%) | " + " | ".join(names) + " | Oracle |",
               "|---:|---:|---:|" + "---:|" * len(names) + "---:|"]
@@ -187,6 +211,10 @@ def to_markdown(report: dict) -> str:
     g = report["lidar_gap_summary"]
     lines += ["", f"LiDAR gaps: {g['mean_clusters']:.1f} objects in view per frame, {g['mean_gaps']:.1f} unexplained "
                   f"({100 * g['frames_with_gaps']:.0f}% of frames have at least one)"]
+    if "track_gap_summary" in report:
+        t = report["track_gap_summary"]
+        lines.append(f"Track gaps: {t['total_gaps']:.0f} in total, {100 * t['frames_with_gaps']:.0f}% of frames "
+                     "have at least one")
     return "\n".join(lines) + "\n"
 
 
@@ -214,9 +242,16 @@ def main() -> None:
     scene_of = sample_to_scene(nusc)
     groups = [scene_of[t] for t in tokens]
 
+    track_gaps = None
+    tracks_path = Path(paths.get("tracks", ""))
+    if paths.get("tracks") and tracks_path.exists():
+        samples = json.loads(tracks_path.read_text())["samples"]
+        track_gaps = [len(samples[t]["gaps"]) for t in tokens]
+        print(f"Including track gaps from {tracks_path}")
     report = build_report(
         uncertainty=np.array([unc[t]["composite_score"] for t in tokens]),
         gaps=gaps, errors=errors, embeddings=embeddings, groups=groups, mining=mining,
+        track_gaps=track_gaps,
     )
     report["config"] = {"detector": cfg["detector"], "mining": mining, "data": d,
                         "lidar_gaps": cfg.get("lidar_gaps", {})}
